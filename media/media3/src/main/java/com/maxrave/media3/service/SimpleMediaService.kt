@@ -193,7 +193,7 @@ internal class SimpleMediaService :
                 service,
                 player,
                 callback,
-            ).setId(this.javaClass.name)
+            ).setId("${javaClass.name}-${java.util.UUID.randomUUID()}")
             // Capped at the platform's own artwork limit so the framework never rescales the shared
             // bitmap in setMetadata — see sizeLimitedForSession (#2500). Falls back to the plain
             // loader if the limit cannot be read.

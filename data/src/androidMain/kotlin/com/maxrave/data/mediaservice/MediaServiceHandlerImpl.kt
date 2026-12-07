@@ -656,6 +656,36 @@ internal class MediaServiceHandlerImpl(
         _format.value = null
         _skipSegments.value = null
         getDataOfNowPlayingTrackStateJob?.cancel()
+        // A track imported from a folder is not a YouTube video. There is no id to look up, no
+        // thumbnail to fetch and nothing to scrobble, and writing it to the songs table would put
+        // a row with a content:// id into Recently played that no other screen can open. Publish
+        // it from its own metadata instead and leave the library alone.
+        if (mediaItem.uri?.startsWith("content://") == true ||
+            mediaItem.uri?.startsWith("file://") == true ||
+            videoId.startsWith("content://") ||
+            videoId.startsWith("file://")
+        ) {
+            songEntityJob?.cancel()
+            _controlState.update { it.copy(isLiked = false) }
+            val entity = mediaItem.toSongEntity()
+            _nowPlayingState.update {
+                it.copy(
+                    songEntity =
+                        entity.copy(
+                            // The embedded cover was copied to a file URI by the importer;
+                            // dropping it here would leave Now Playing without artwork.
+                            thumbnails =
+                                mediaItem.metadata.artworkUri
+                                    ?.takeIf { uri -> uri.isNotBlank() && uri != "null" },
+                            durationSeconds =
+                                (player.duration / 1000).toInt()
+                                    .takeIf { seconds -> seconds > 0 }
+                                    ?: entity.durationSeconds,
+                        ),
+                )
+            }
+            return
+        }
         getDataOfNowPlayingTrackStateJob =
             coroutineScope.launch {
                 Logger.w(TAG, "getDataOfNowPlayingState: $videoId")
@@ -1743,6 +1773,38 @@ internal class MediaServiceHandlerImpl(
         }
     }
 
+    override fun playLocalQueue(
+        tracks: List<Track>,
+        startIndex: Int,
+    ) {
+        if (tracks.isEmpty()) return
+        val index = startIndex.coerceIn(tracks.indices)
+        loadJob?.cancel()
+        clearMediaItems()
+        player.shuffleModeEnabled = false
+        _queueData.update {
+            it.copy(
+                data =
+                    QueueData.Data(
+                        listTracks = tracks,
+                        firstPlayedTrack = tracks[index],
+                        playlistName = "On this device",
+                        playlistType = PlaylistType.LOCAL_PLAYLIST,
+                    ),
+                queueState = QueueData.StateSource.STATE_INITIALIZED,
+            )
+        }
+        player.albumTrackIds = emptySet()
+        // Added without the prepare-and-play that addMediaItemNotSet does, so a row tapped
+        // further down the list does not audibly start the first track on the way there.
+        tracks.forEach { player.addMediaItem(it.toGenericMediaItem()) }
+        player.seekTo(index, 0)
+        player.prepare()
+        player.playWhenReady = true
+        _currentSongIndex.value = index
+        updateNextPreviousTrackAvailability()
+    }
+
     override fun setQueueData(queueData: QueueData.Data) {
         _queueData.update {
             it.copy(
@@ -2401,7 +2463,11 @@ internal class MediaServiceHandlerImpl(
                 // the end, so saving in that window persists a queue missing the current
                 // track (plus a blank media id), which desyncs the next restore.
                 val videoId = nowPlayingState.value.songEntity?.videoId
-                if (videoId != null && queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED) {
+                // A local file is not a YouTube video: restoring it needs the folder scan
+                // again, and a content:// id in the recent-songs store only points at a file
+                // that may be gone. The Local tab restores its own queue instead.
+                val isLocal = videoId?.startsWith("content://") == true || videoId?.startsWith("file://") == true
+                if (videoId != null && !isLocal && queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED) {
                     dataStoreManager.saveRecentSong(
                         videoId,
                         player.contentPosition,
@@ -2437,6 +2503,7 @@ internal class MediaServiceHandlerImpl(
     private fun mayBeSaveRecentPosition() {
         coroutineScope.launch {
             val videoId = nowPlayingState.value.songEntity?.videoId ?: return@launch
+            if (videoId.startsWith("content://") || videoId.startsWith("file://")) return@launch
             dataStoreManager.saveRecentSong(videoId, player.contentPosition)
         }
     }

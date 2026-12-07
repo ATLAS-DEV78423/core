@@ -88,6 +88,19 @@ interface MediaPlayerHandler {
 
     fun setQueueData(queueData: QueueData.Data)
 
+    /**
+     * Plays a queue of files the user already owns. Unlike [loadMediaItem] this never writes
+     * to the song library and never asks YouTube for related tracks: the queue is exactly
+     * [tracks] and each item's media id is its document URI. No-op on platforms without a
+     * local importer.
+     */
+    fun playLocalQueue(
+        tracks: List<Track>,
+        startIndex: Int = 0,
+    ) {
+        // Optional for players (Desktop) that do not surface a local queue.
+    }
+
     fun getCurrentMediaItem(): GenericMediaItem?
 
     // Track operations

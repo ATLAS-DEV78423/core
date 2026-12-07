@@ -2,6 +2,7 @@ package com.maxrave.media3.di
 
 import android.app.Activity
 import android.content.Context
+import android.net.Uri
 import android.content.Context.BIND_AUTO_CREATE
 import android.content.Intent
 import android.content.ServiceConnection
@@ -20,6 +21,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.NoOpCacheEvictor
@@ -38,8 +40,11 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.flac.FlacExtractor
 import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.ogg.OggExtractor
+import androidx.media3.extractor.wav.WavExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
 import com.maxrave.common.Config.CANVAS_CACHE
@@ -412,6 +417,12 @@ private fun provideExtractorFactory(): ExtractorsFactory =
             Mp4Extractor(
                 DefaultSubtitleParserFactory(),
             ),
+            // Files imported from a folder: a stream always arrives as one of the four containers
+            // above, but a local folder is whatever the user owns — MP3 first, then the rest of
+            // the formats the Local tab accepts. They are last so streaming sniffs exactly as before.
+            Mp3Extractor(0),
+            WavExtractor(),
+            OggExtractor(),
         )
     }
 
@@ -425,21 +436,79 @@ private fun provideMediaSourceFactory(
     coroutineScope: CoroutineScope,
 ): DefaultMediaSourceFactory =
     DefaultMediaSourceFactory(
-        provideResolvingDataSourceFactory(
-            provideCacheDataSource(
-                downloadCache,
-                playerCache,
-                context,
-                provideProxy(dataStoreManager),
-            ),
-            downloadCache,
-            playerCache,
-            dataStoreManager,
-            streamRepository,
-            coroutineScope,
+        LocalFileAwareDataSourceFactory(
+            remote =
+                provideResolvingDataSourceFactory(
+                    provideCacheDataSource(
+                        downloadCache,
+                        playerCache,
+                        context,
+                        provideProxy(dataStoreManager),
+                    ),
+                    downloadCache,
+                    playerCache,
+                    dataStoreManager,
+                    streamRepository,
+                    coroutineScope,
+                ),
+            local = DefaultDataSource.Factory(context),
         ),
         provideExtractorFactory(),
     ).setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy())
+
+/**
+ * Every source the player builds is a YouTube stream: [provideResolvingDataSourceFactory] rewrites
+ * the request URI to a freshly resolved stream URL, keyed by the media id, and the cache sits
+ * underneath. A track imported from a folder already is its own file — a `content://` document from
+ * SAF — so there is nothing to resolve, and rewriting that URI asks the stream resolver for a video
+ * id that happens to look like a path. Those URIs go to a plain [DefaultDataSource] instead, which
+ * is the one that knows how to open a document through the content resolver.
+ */
+@UnstableApi
+private class LocalFileAwareDataSourceFactory(
+    private val remote: DataSource.Factory,
+    private val local: DataSource.Factory,
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource {
+        val remoteSource = remote.createDataSource()
+        val localSource = local.createDataSource()
+        return object : DataSource {
+            private var opened: DataSource? = null
+
+            override fun open(dataSpec: DataSpec): Long {
+                val source = if (dataSpec.uri.scheme in LOCAL_SCHEMES) localSource else remoteSource
+                opened = source
+                return source.open(dataSpec)
+            }
+
+            override fun read(
+                buffer: ByteArray,
+                offset: Int,
+                length: Int,
+            ): Int = (opened ?: error("read() before open()")).read(buffer, offset, length)
+
+            override fun getUri(): Uri? = opened?.uri
+
+            override fun close() {
+                try {
+                    opened?.close()
+                } finally {
+                    opened = null
+                }
+            }
+
+            override fun addTransferListener(transferListener: TransferListener) {
+                remoteSource.addTransferListener(transferListener)
+                localSource.addTransferListener(transferListener)
+            }
+        }
+    }
+
+    private companion object {
+        /** Schemes that point at a file the user already has, never at something to fetch. */
+        val LOCAL_SCHEMES = setOf("content", "file", "asset", "android.resource")
+    }
+}
 
 /** The proxy the user configured, for every HTTP source the player opens. */
 private fun provideProxy(dataStoreManager: DataStoreManager): Proxy? =

@@ -1306,11 +1306,15 @@ internal class CrossfadeExoPlayerAdapter(
     }
 
     override fun clearMediaItems() {
+        // The playlist itself is cleared synchronously. Callers that replace the queue in one go
+        // (playLocalQueue: clear, add the new tracks, seek, prepare) used to race this coroutine:
+        // it ran after the new items were appended and wiped them again, leaving the player with
+        // no current item. Only the player teardown stays off the caller's thread.
+        playlist.clear()
+        localCurrentMediaItemIndex = -1
+        clearShuffleOrder()
+        notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
         coroutineScope.launch {
-            playlist.clear()
-            localCurrentMediaItemIndex = -1
-            clearShuffleOrder()
-            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
             cleanupCurrentPlayerInternal()
             clearAllPrecacheInternal()
         }
